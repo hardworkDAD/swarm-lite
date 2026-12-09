@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Zero-latency terminal TUI model picker for SWML subagent (Worker) default model.
+
+Reads/writes ~/.gemini/config/skills/swml/config.json (override with SWML_CONFIG_PATH).
+Pure Python 3 standard library only — instant startup, zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import datetime
+import json
+import os
+import select
+import shutil
+import sys
+import termios
+import tty
+from typing import Dict, List, Optional, Tuple
+
+DEFAULT_MODEL_ID = "gemini-4-hydrogen-high"
+CONFIG_PATH = os.path.expanduser(
+    os.environ.get("SWML_CONFIG_PATH", "~/.gemini/config/skills/swml/config.json")
+)
+
+# (group, model_id, display_name, tag)
+MODEL_CATALOG: List[Tuple[str, str, str, str]] = [
+    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "推荐默认"),
+    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", "深度推理"),
+    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", "轻量快速"),
+    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", "极速省额"),
+    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-high", "Gemini 4 Carbon (High)", "强均衡"),
+    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", ""),
+    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-low", "Gemini 4 Carbon (Low)", ""),
+    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "顶配推理"),
+    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-high", "Gemini 4 Neon (High)", ""),
+    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-medium", "Gemini 4 Neon (Medium)", ""),
+    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-low", "Gemini 4 Neon (Low)", ""),
+    ("Claude Sonnet 5.5", "claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", "编码强项"),
+    ("Claude Sonnet 5.5", "claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", ""),
+    ("Claude Sonnet 5.5", "claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", ""),
+    ("Claude Opus 5.5", "claude-opus-5-5-high", "Claude Opus 5.5 (High)", "旗舰深度"),
+    ("Claude Opus 5.5", "claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", ""),
+    ("Claude Opus 5.5", "claude-opus-5-5-low", "Claude Opus 5.5 (Low)", ""),
+    ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator (Carbon)", ""),
+    ("Orchestrator", "gemini-pro-orchestrator-argon", "Orchestrator (Argon)", ""),
+    ("Orchestrator", "gemini-pro-orchestrator-neon", "Orchestrator (Neon)", ""),
+]
+
+# ANSI styling
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+BG_SEL = "\033[48;5;238m"
+HIDE_CURSOR = "\033[?25l"
+SHOW_CURSOR = "\033[?25h"
+ALT_SCREEN_ON = "\033[?1049h"
+ALT_SCREEN_OFF = "\033[?1049l"
+CLEAR_SCREEN = "\033[2J\033[H"
+
+
+def load_config() -> Dict[str, object]:
+    if not os.path.isfile(CONFIG_PATH):
+        return {"default_worker_model": DEFAULT_MODEL_ID}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return {"default_worker_model": DEFAULT_MODEL_ID}
+        if not data.get("default_worker_model"):
+            data["default_worker_model"] = DEFAULT_MODEL_ID
+        return data
+    except Exception:
+        return {"default_worker_model": DEFAULT_MODEL_ID}
+
+
+def save_config(model_id: str, extra_custom: bool = False) -> None:
+    cfg = load_config()
+    cfg["default_worker_model"] = model_id
+    cfg["updated_at"] = datetime.date.today().isoformat()
+    known_ids = {m[1] for m in MODEL_CATALOG}
+    if extra_custom and model_id not in known_ids:
+        custom = cfg.get("custom_models")
+        if not isinstance(custom, list):
+            custom = []
+        if model_id not in custom:
+            custom.append(model_id)
+        cfg["custom_models"] = custom
+
+    parent = os.path.dirname(os.path.abspath(CONFIG_PATH))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{CONFIG_PATH}.tmp.{os.getpid()}"
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, CONFIG_PATH)
+
+
+def build_effective_catalog(cfg: Dict[str, object]) -> List[Tuple[str, str, str, str]]:
+    items = list(MODEL_CATALOG)
+    known_ids = {m[1] for m in items}
+    custom = cfg.get("custom_models")
+    extras: List[str] = []
+    if isinstance(custom, list):
+        extras.extend(str(x) for x in custom if isinstance(x, str) and x.strip())
+    cur = str(cfg.get("default_worker_model") or "")
+    if cur and cur not in known_ids and cur not in extras:
+        extras.append(cur)
+    for cid in extras:
+        if cid not in known_ids:
+            items.append(("Custom (自定义模型)", cid, cid, "自定义"))
+            known_ids.add(cid)
+    return items
+
+
+def display_name_for(model_id: str, catalog: List[Tuple[str, str, str, str]]) -> str:
+    for _, mid, dname, _ in catalog:
+        if mid == model_id:
+            return dname
+    return model_id
+
+
+def resolve_model_query(
+    query: str, catalog: List[Tuple[str, str, str, str]]
+) -> Tuple[Optional[str], List[Tuple[str, str, str, str]]]:
+    q = query.strip().lower()
+    if not q:
+        return None, []
+    for item in catalog:
+        if item[1].lower() == q or item[2].lower() == q:
+            return item[1], [item]
+    matches = [
+        item
+        for item in catalog
+        if q in item[1].lower() or q in item[2].lower()
+    ]
+    if not matches:
+        tokens = [t for t in q.replace("-", " ").replace("_", " ").split() if t]
+        if len(tokens) >= 2:
+            matches = [
+                item
+                for item in catalog
+                if all(tok in f"{item[1]} {item[2]}".lower() for tok in tokens)
+            ]
+    if len(matches) == 1:
+        return matches[0][1], matches
+    return None, matches
+
+
+def read_key(fd: int) -> str:
+    b = os.read(fd, 1)
+    if not b:
+        return "EOF"
+    if b == b"\x1b":
+        # Distinguish bare Escape from ANSI arrow/navigation sequences.
+        r, _, _ = select.select([fd], [], [], 0.04)
+        if not r:
+            return "ESC"
+        seq = os.read(fd, 1)
+        if seq in (b"[", b"O"):
+            r2, _, _ = select.select([fd], [], [], 0.04)
+            if r2:
+                code = os.read(fd, 1)
+                if code == b"A":
+                    return "UP"
+                if code == b"B":
+                    return "DOWN"
+                if code == b"H":
+                    return "HOME"
+                if code == b"F":
+                    return "END"
+                if code in (b"5", b"6"):
+                    r3, _, _ = select.select([fd], [], [], 0.04)
+                    if r3:
+                        os.read(fd, 1)
+                    return "PGUP" if code == b"5" else "PGDN"
+        return "ESC"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b"\x03":
+        return "CTRL_C"
+    if b in (b"\x7f", b"\x08"):
+        return "BACKSPACE"
+    if b == b"\x15":
+        return "CTRL_U"
+    if b == b"\x10":
+        return "UP"
+    if b == b"\x0e":
+        return "DOWN"
+    if b == b"\t":
+        return "TAB"
+    try:
+        ch = b.decode("utf-8")
+        if ch.isprintable():
+            return f"CHAR:{ch}"
+    except UnicodeDecodeError:
+        pass
+    return "OTHER"
+
+
+def _clip(text: str, max_cols: int) -> str:
+    if max_cols <= 4:
+        return text[:max_cols]
+    if len(text) <= max_cols:
+        return text
+    return text[: max_cols - 1] + "…"
+
+
+def run_tui(cfg: Dict[str, object]) -> int:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(
+            "[错误] 当前不是交互式终端。请直接运行 `swml-model list` 或 `swml-model <模型名>`。",
+            file=sys.stderr,
+        )
+        return 2
+
+    catalog = build_effective_catalog(cfg)
+    current_model = str(cfg.get("default_worker_model") or DEFAULT_MODEL_ID)
+    query = ""
+    selected_idx = 0
+    for idx, item in enumerate(catalog):
+        if item[1] == current_model:
+            selected_idx = idx
+            break
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    chosen_id: Optional[str] = None
+
+    def filtered_items() -> List[Tuple[str, str, str, str]]:
+        q = query.strip().lower()
+        if not q:
+            return catalog
+        tokens = q.split()
+        out = []
+        for item in catalog:
+            hay = f"{item[0]} {item[1]} {item[2]} {item[3]}".lower()
+            if all(tok in hay for tok in tokens):
+                out.append(item)
+        return out
+
+    def build_rows(items: List[Tuple[str, str, str, str]]) -> Tuple[List[Tuple[str, object]], List[int]]:
+        rows: List[Tuple[str, object]] = []
+        item_row_indices: List[int] = []
+        last_group = None
+        for idx, item in enumerate(items):
+            if item[0] != last_group:
+                rows.append(("group", item[0]))
+                last_group = item[0]
+            item_row_indices.append(len(rows))
+            rows.append(("item", (idx, item)))
+        return rows, item_row_indices
+
+    try:
+        tty.setraw(fd)
+        sys.stdout.write(ALT_SCREEN_ON + HIDE_CURSOR)
+        sys.stdout.flush()
+
+        scroll_top = 0
+        while True:
+            items = filtered_items()
+            if items:
+                selected_idx = max(0, min(selected_idx, len(items) - 1))
+            else:
+                selected_idx = 0
+
+            cols, lines = shutil.get_terminal_size((100, 28))
+            inner_w = max(40, min(cols - 2, 92))
+            header_lines = 5
+            footer_lines = 3
+            body_h = max(5, lines - header_lines - footer_lines)
+
+            rows, item_row_indices = build_rows(items)
+            if items:
+                cur_row = item_row_indices[selected_idx]
+                # Keep group header visible when cursor sits on first item of a group.
+                top_target = cur_row - 1 if (cur_row > 0 and rows[cur_row - 1][0] == "group") else cur_row
+                if top_target < scroll_top:
+                    scroll_top = top_target
+                elif cur_row >= scroll_top + body_h:
+                    scroll_top = cur_row - body_h + 1
+                max_scroll = max(0, len(rows) - body_h)
+                scroll_top = max(0, min(scroll_top, max_scroll))
+            else:
+                scroll_top = 0
+
+            buf: List[str] = [CLEAR_SCREEN]
+            cur_disp = display_name_for(current_model, catalog)
+            buf.append(f" {BOLD}{CYAN}SWML 子代理（Worker）模型选择{RESET}\r\n")
+            buf.append(
+                f" {DIM}当前默认:{RESET} {GREEN}{BOLD}{cur_disp}{RESET} "
+                f"{DIM}({current_model}){RESET}\r\n"
+            )
+            search_hint = (
+                f"{BOLD}{query}{RESET}{DIM}_{RESET}"
+                if query
+                else f"{DIM}直接输入关键词筛选（如 hydrogen / sonnet / opus / xhigh）...{RESET}"
+            )
+            buf.append(f" {CYAN}筛选 >{RESET} {search_hint}\r\n")
+            buf.append(f" {DIM}{'─' * inner_w}{RESET}\r\n")
+
+            if not items:
+                buf.append(f"\r\n   {YELLOW}未匹配到模型，按 Backspace 修改筛选词或 Esc 取消。{RESET}\r\n")
+            else:
+                visible = rows[scroll_top : scroll_top + body_h]
+                for rtype, payload in visible:
+                    if rtype == "group":
+                        buf.append(f" {DIM}{BOLD}{payload}{RESET}\r\n")
+                    else:
+                        idx, (_, mid, dname, tag) = payload  # type: ignore[misc]
+                        is_sel = idx == selected_idx
+                        is_cur = mid == current_model
+                        pointer = f"{CYAN}❯{RESET}" if is_sel else " "
+                        dot = f"{GREEN}●{RESET}" if is_cur else " "
+                        badge = ""
+                        if is_cur:
+                            badge += f" {GREEN}[当前]{RESET}"
+                        if tag:
+                            badge += f" {YELLOW}[{tag}]{RESET}"
+                        id_part = f" {DIM}({mid}){RESET}"
+                        raw_line = f" {pointer} {dot} {dname:<30s}"
+                        if is_sel:
+                            line_out = f"{BG_SEL}{BOLD}{raw_line}{RESET}{BG_SEL}{id_part}{badge}{RESET}"
+                        else:
+                            line_out = f"{raw_line}{id_part}{badge}"
+                        buf.append(line_out + "\r\n")
+
+                # Pad remaining body rows for steady footer placement.
+                pad = body_h - len(visible)
+                if pad > 0:
+                    buf.append("\r\n" * pad)
+
+            buf.append(f" {DIM}{'─' * inner_w}{RESET}\r\n")
+            scroll_info = f"{selected_idx + 1}/{len(items)}" if items else "0/0"
+            buf.append(
+                f" {DIM}↑/↓ 选择  •  输入文字筛选  •  Enter 确认保存  •  Esc/Ctrl+C 取消  [{scroll_info}]{RESET}\r\n"
+            )
+            sys.stdout.write("".join(buf))
+            sys.stdout.flush()
+
+            key = read_key(fd)
+            if key in ("ESC", "CTRL_C", "EOF"):
+                chosen_id = None
+                break
+            elif key == "UP":
+                if items:
+                    selected_idx = (selected_idx - 1) % len(items)
+            elif key in ("DOWN", "TAB"):
+                if items:
+                    selected_idx = (selected_idx + 1) % len(items)
+            elif key == "HOME":
+                selected_idx = 0
+            elif key == "END":
+                if items:
+                    selected_idx = len(items) - 1
+            elif key == "PGUP":
+                if items:
+                    selected_idx = max(0, selected_idx - 5)
+            elif key == "PGDN":
+                if items:
+                    selected_idx = min(len(items) - 1, selected_idx + 5)
+            elif key == "BACKSPACE":
+                if query:
+                    query = query[:-1]
+                    selected_idx = 0
+            elif key == "CTRL_U":
+                query = ""
+                selected_idx = 0
+            elif key == "ENTER":
+                if items:
+                    chosen_id = items[selected_idx][1]
+                    break
+            elif key.startswith("CHAR:"):
+                ch = key[5:]
+                if ch == "q" and not query:
+                    chosen_id = None
+                    break
+                query += ch
+                selected_idx = 0
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write(SHOW_CURSOR + ALT_SCREEN_OFF)
+        sys.stdout.flush()
+
+    if chosen_id is None:
+        print(f"已取消修改，当前 SWML 子代理模型仍为: {display_name_for(current_model, catalog)} ({current_model})")
+        return 0
+
+    save_config(chosen_id)
+    chosen_disp = display_name_for(chosen_id, catalog)
+    print(f"{GREEN}✓{RESET} SWML 默认子代理模型已更新为: {BOLD}{chosen_disp}{RESET} ({chosen_id})")
+    print(f"  配置文件: {CONFIG_PATH}")
+    print("  说明: 新会话 /swml 或当前会话下一波新派发的 Worker 将自动使用该模型。")
+    return 0
+
+
+def print_usage() -> None:
+    print(
+        "用法: swml-model [子命令 | <模型名/简写>]\n"
+        "\n"
+        "零延迟终端 TUI 工具，用于快速查看和修改 SWML 子代理（Worker）默认模型。\n"
+        f"配置文件: {CONFIG_PATH}\n"
+        "\n"
+        "常用方式:\n"
+        "  swml-model                     打开交互式 TUI 选择器（↑/↓ 选择、打字筛选、Enter 生效）\n"
+        "  swml-model current             查看当前默认子代理模型\n"
+        "  swml-model list                列出全部内置及自定义模型\n"
+        "  swml-model <模型ID或简写>       直接切换（如 swml-model hydrogen-xhigh / sonnet-high / opus-high）\n"
+        "  swml-model --custom <模型ID>    写入任意自定义模型 ID（适配未来新增模型）\n"
+        "  swml-model reset               恢复默认模型 (gemini-4-hydrogen-high)\n"
+        "  swml-model -h, --help          显示本帮助\n"
+    )
+
+
+def main(argv: List[str]) -> int:
+    cfg = load_config()
+    catalog = build_effective_catalog(cfg)
+    current_model = str(cfg.get("default_worker_model") or DEFAULT_MODEL_ID)
+
+    if not argv:
+        return run_tui(cfg)
+
+    arg0 = argv[0]
+    if arg0 in ("-h", "--help", "help"):
+        print_usage()
+        return 0
+
+    if arg0 in ("current", "--current", "show", "status"):
+        print(f"{current_model}  ({display_name_for(current_model, catalog)})")
+        return 0
+
+    if arg0 in ("list", "--list", "ls"):
+        last_group = None
+        for grp, mid, dname, tag in catalog:
+            if grp != last_group:
+                print(f"\n[{grp}]")
+                last_group = grp
+            mark = "*" if mid == current_model else " "
+            tag_str = f" [{tag}]" if tag else ""
+            print(f"  {mark} {mid:<32s} {dname}{tag_str}")
+        print(f"\n当前默认: {current_model}  (配置文件: {CONFIG_PATH})")
+        return 0
+
+    if arg0 == "reset":
+        save_config(DEFAULT_MODEL_ID)
+        print(f"✓ 已恢复 SWML 默认子代理模型为: {display_name_for(DEFAULT_MODEL_ID, catalog)} ({DEFAULT_MODEL_ID})")
+        return 0
+
+    if arg0 == "--custom":
+        if len(argv) < 2 or not argv[1].strip():
+            print("[错误] --custom 需要提供模型 ID。", file=sys.stderr)
+            return 2
+        custom_id = argv[1].strip()
+        save_config(custom_id, extra_custom=True)
+        print(f"✓ SWML 默认子代理模型已更新为自定义模型: {custom_id}")
+        print(f"  配置文件: {CONFIG_PATH}")
+        return 0
+
+    query = " ".join(argv[1:] if arg0 == "set" else argv).strip()
+    resolved, matches = resolve_model_query(query, catalog)
+    if resolved is None:
+        if not matches:
+            print(
+                f"[错误] 未找到匹配 '{query}' 的内置模型。\n"
+                "提示: 运行 `swml-model list` 查看列表，或用 `swml-model --custom <模型ID>` 写入自定义模型。",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[错误] '{query}' 匹配到多个候选，请提供更精确的名称：", file=sys.stderr)
+            for _, mid, dname, _ in matches:
+                print(f"  - {mid} ({dname})", file=sys.stderr)
+        return 1
+
+    save_config(resolved)
+    print(f"✓ SWML 默认子代理模型已更新为: {display_name_for(resolved, catalog)} ({resolved})")
+    print(f"  配置文件: {CONFIG_PATH}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
