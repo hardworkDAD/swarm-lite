@@ -2,7 +2,7 @@
 
 给 [Antigravity](https://antigravity.google/) 用的轻量化主从分工技能（输入 `/swml` 触发），配套 0 延迟终端模型切换工具 `swml-model`。
 
-一句话总结：**让聪明的主模型只当“大脑”——聊需求、定方案、最后看 diff 验收；把翻代码、改代码、跑编译、跑测试这些又长又吵的脏活累活，全都甩给独立的执行面 Worker（默认 `gemini-4-hydrogen-high`，随时可换）去干。**
+一句话总结：**让聪明的主模型只当“大脑”——聊需求、定方案、最后看 diff 验收；把翻代码、改代码、跑编译、跑测试这些又长又吵的脏活累活，全都甩给独立的执行面 Worker（默认 `gemini-helium-xhigh`，随时可换）去干。**
 
 > **为什么叫 `swml`？**  
 > `swml` 是 **Sw**ar**m** **L**ite 的缩写：敲 `/swml` 只有 4 个字母顺手好记，意思就是“精简版 Swarm”。
@@ -18,7 +18,7 @@
 
 **SWML 的做法很直接：**
 
-- **大脑和手脚分开**：主会话只管和你对齐需求、设计方案和基于 `git diff` 的只读验收；查大文件、改代码、跑构建和测试、修报错、做 Git 提交，全部隔离在可配置模型的执行面 Worker（默认 `gemini-4-hydrogen-high`）里完成，满屏日志不会污染主对话。
+- **大脑和手脚分开**：主会话只管和你对齐需求、设计方案和基于 `git diff` 的只读验收；查大文件、改代码、跑构建和测试、修报错、做 Git 提交，全部隔离在可配置模型的执行面 Worker（默认 `gemini-helium-xhigh`）里完成，满屏日志不会污染主对话。
 - **不养闲人**：只建真正干活的 Worker，严禁创建旁白（narrator）、监控（monitor）之类的陪跑角色。
 - **干完一阶段就换干净的 Worker**：先派只读 Worker 查清楚代码，查完直接销毁；真正写代码时再开全新的 Worker，不把查代码时的废话带进编码阶段。
 - **分级提交 + 严格终审**：高风险核心改动由主模型先看 `git diff` 终审（含 GUI 布局/字体/配色门禁）再放行提交；低风险标准改动支持预授权自检后直接提交，显著减少协议空转回合。真碰到改 2~3 次还过不了的硬骨头，Worker 会自动停手交给主模型接管。
@@ -82,15 +82,17 @@ mkdir -p ~/.local/bin && cp swarm-lite/bin/swml-model ~/.local/bin/swml-model &&
 
 ### 0 延迟切换子代理模型（`swml-model`）
 
-Worker 默认模型保存在 `~/.gemini/config/skills/swml/config.json`（默认 `gemini-4-hydrogen-high`）。在任意终端直接运行 `swml-model`，像原生 `/model` 一样 0ms 秒弹交互选择器：
+Worker 默认模型保存在 `~/.gemini/config/skills/swml/config.json`（默认 `gemini-helium-xhigh`）。在任意终端直接运行 `swml-model`，像原生 `/model` 一样 0ms 秒弹交互选择器：
 
 ```bash
 swml-model                  # 打开 0 延迟终端 TUI 选择器（↑/↓ 选择、直接打字筛选、Enter 生效、Esc 取消）
 swml-model current          # 查看当前默认子代理模型
-swml-model list             # 列出全部内置及自定义模型
-swml-model sonnet-high      # 直接按 ID 或简写一键切换（如 hydrogen-xhigh / opus-high / carbon-high）
+swml-model list             # 列出全部内置、同步及自定义模型
+swml-model helium-high      # 直接按 ID 或简写一键切换（如 helium-xhigh / hydrogen-high / sonnet-high / opus-high）
+swml-model sync             # 调用 agy models 按需同步并缓存最新可用模型（不影响 0ms 启动）
+swml-model sync --clear     # 清除本地同步缓存，恢复仅使用内置目录
 swml-model --custom <ID>    # 写入任意自定义模型 ID（适配未来新模型）
-swml-model reset            # 一键恢复默认 gemini-4-hydrogen-high
+swml-model reset            # 一键恢复默认 gemini-helium-xhigh
 ```
 
 > SWML 会在激活 `/swml` 以及**每轮新任务开始派单前**自动重读 `config.json`——在旁边终端切完模型，下一波新派发的 Worker 立刻生效；如果只想临时切换某个正在等待的在途 Worker，直接在对话里说一声即可（不改默认配置）。

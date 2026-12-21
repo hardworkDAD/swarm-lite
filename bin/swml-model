@@ -10,41 +10,49 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import select
 import shutil
+import subprocess
 import sys
 import termios
 import tty
 from typing import Dict, List, Optional, Tuple
 
-DEFAULT_MODEL_ID = "gemini-4-hydrogen-high"
+DEFAULT_MODEL_ID = "gemini-helium-xhigh"
 CONFIG_PATH = os.path.expanduser(
     os.environ.get("SWML_CONFIG_PATH", "~/.gemini/config/skills/swml/config.json")
 )
 
 # (group, model_id, display_name, tag)
 MODEL_CATALOG: List[Tuple[str, str, str, str]] = [
-    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", "推荐默认"),
-    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", "深度推理"),
-    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", "轻量快速"),
-    ("Gemini 4 Hydrogen (高速主力执行)", "gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", "极速省额"),
-    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-high", "Gemini 4 Carbon (High)", "强均衡"),
-    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", ""),
-    ("Gemini 4 Carbon (均衡主力)", "gemini-4-carbon-low", "Gemini 4 Carbon (Low)", ""),
-    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "顶配推理"),
-    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-high", "Gemini 4 Neon (High)", ""),
-    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-medium", "Gemini 4 Neon (Medium)", ""),
-    ("Gemini 4 Neon (高阶推理)", "gemini-4-neon-low", "Gemini 4 Neon (Low)", ""),
+    ("Gemini Helium (新一代高速执行)", "gemini-helium-xhigh", "Gemini Helium (XHigh)", "推荐默认"),
+    ("Gemini Helium (新一代高速执行)", "gemini-helium-high", "Gemini Helium (High)", "高速均衡"),
+    ("Gemini Helium (新一代高速执行)", "gemini-helium-medium", "Gemini Helium (Medium)", "轻量快速"),
+    ("Gemini Helium (新一代高速执行)", "gemini-helium-low", "Gemini Helium (Low)", "极速省额"),
+    ("Gemini Hydrogen (经典高速执行)", "gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)", "深度推理"),
+    ("Gemini Hydrogen (经典高速执行)", "gemini-4-hydrogen-high", "Gemini Hydrogen (High)", ""),
+    ("Gemini Hydrogen (经典高速执行)", "gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)", ""),
+    ("Gemini Hydrogen (经典高速执行)", "gemini-4-hydrogen-low", "Gemini Hydrogen (Low)", ""),
+    ("Gemini Carbon (均衡主力)", "gemini-4-carbon-high", "Gemini Carbon (High)", "强均衡"),
+    ("Gemini Carbon (均衡主力)", "gemini-4-carbon-medium", "Gemini Carbon (Medium)", ""),
+    ("Gemini Carbon (均衡主力)", "gemini-4-carbon-low", "Gemini Carbon (Low)", ""),
+    ("Gemini Neon (高阶推理)", "gemini-4-neon-xhigh", "Gemini Neon (XHigh)", "顶配推理"),
+    ("Gemini Neon (高阶推理)", "gemini-4-neon-high", "Gemini Neon (High)", ""),
+    ("Gemini Neon (高阶推理)", "gemini-4-neon-medium", "Gemini Neon (Medium)", ""),
+    ("Gemini Neon (高阶推理)", "gemini-4-neon-low", "Gemini Neon (Low)", ""),
     ("Claude Sonnet 5.5", "claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", "编码强项"),
     ("Claude Sonnet 5.5", "claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", ""),
     ("Claude Sonnet 5.5", "claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", ""),
     ("Claude Opus 5.5", "claude-opus-5-5-high", "Claude Opus 5.5 (High)", "旗舰深度"),
     ("Claude Opus 5.5", "claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", ""),
     ("Claude Opus 5.5", "claude-opus-5-5-low", "Claude Opus 5.5 (Low)", ""),
-    ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator (Carbon)", ""),
-    ("Orchestrator", "gemini-pro-orchestrator-argon", "Orchestrator (Argon)", ""),
     ("Orchestrator", "gemini-pro-orchestrator-neon", "Orchestrator (Neon)", ""),
+    ("Orchestrator", "gemini-pro-orchestrator", "Orchestrator (Carbon)", ""),
 ]
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+AGY_MODEL_LINE_RE = re.compile(r"^([a-z][a-z0-9._-]{2,})\s+(.+?)\s*$")
 
 # ANSI styling
 RESET = "\033[0m"
@@ -77,19 +85,7 @@ def load_config() -> Dict[str, object]:
         return {"default_worker_model": DEFAULT_MODEL_ID}
 
 
-def save_config(model_id: str, extra_custom: bool = False) -> None:
-    cfg = load_config()
-    cfg["default_worker_model"] = model_id
-    cfg["updated_at"] = datetime.date.today().isoformat()
-    known_ids = {m[1] for m in MODEL_CATALOG}
-    if extra_custom and model_id not in known_ids:
-        custom = cfg.get("custom_models")
-        if not isinstance(custom, list):
-            custom = []
-        if model_id not in custom:
-            custom.append(model_id)
-        cfg["custom_models"] = custom
-
+def write_config_dict(cfg: Dict[str, object]) -> None:
     parent = os.path.dirname(os.path.abspath(CONFIG_PATH))
     os.makedirs(parent, exist_ok=True)
     tmp_path = f"{CONFIG_PATH}.tmp.{os.getpid()}"
@@ -101,9 +97,158 @@ def save_config(model_id: str, extra_custom: bool = False) -> None:
     os.replace(tmp_path, CONFIG_PATH)
 
 
+def save_config(model_id: str, extra_custom: bool = False) -> None:
+    cfg = load_config()
+    cfg["default_worker_model"] = model_id
+    cfg["updated_at"] = datetime.date.today().isoformat()
+    known_ids = {m[1] for m in MODEL_CATALOG}
+    synced = cfg.get("synced_models")
+    if isinstance(synced, list):
+        for entry in synced:
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                known_ids.add(entry["id"])
+    if extra_custom and model_id not in known_ids:
+        custom = cfg.get("custom_models")
+        if not isinstance(custom, list):
+            custom = []
+        if model_id not in custom:
+            custom.append(model_id)
+        cfg["custom_models"] = custom
+    write_config_dict(cfg)
+
+
+def infer_synced_group(display_name: str, model_id: str) -> str:
+    base = re.sub(r"\s*\([^)]*\)\s*$", "", display_name).strip()
+    if base:
+        return f"{base} (已同步)"
+    prefix = model_id.split("-")[0]
+    return f"{prefix.capitalize()} (已同步)" if prefix else "Synced (已同步新模型)"
+
+
+def parse_agy_models_output(output: str) -> List[Dict[str, str]]:
+    parsed: List[Dict[str, str]] = []
+    seen = set()
+    for raw_line in output.splitlines():
+        # Strip ANSI escapes and spinner progress overwritten with carriage returns.
+        if "\r" in raw_line:
+            parts = [ANSI_ESCAPE_RE.sub("", p).strip() for p in raw_line.split("\r")]
+            parts = [p for p in parts if p]
+            line = parts[-1] if parts else ""
+        else:
+            line = ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        match = AGY_MODEL_LINE_RE.match(line)
+        if not match:
+            continue
+        mid, dname = match.group(1), match.group(2).strip()
+        if not dname or ("-" not in mid and not any(ch.isdigit() for ch in mid)):
+            continue
+        if mid in seen:
+            continue
+        seen.add(mid)
+        parsed.append({"id": mid, "name": dname})
+    return parsed
+
+
+def run_sync(clear: bool = False) -> int:
+    cfg = load_config()
+    if clear:
+        cfg.pop("synced_models", None)
+        cfg.pop("synced_at", None)
+        write_config_dict(cfg)
+        print("✓ 已清除本地同步模型缓存，恢复使用内置模型目录。")
+        print(f"  配置文件: {CONFIG_PATH}")
+        return 0
+
+    agy_bin = os.environ.get("SWML_AGY_BIN") or shutil.which("agy")
+    if not agy_bin:
+        print(
+            "[错误] 未找到 `agy` 可执行文件，无法同步模型列表。\n"
+            "提示: 请确认 Antigravity CLI 已安装并在 PATH 中（或通过 SWML_AGY_BIN 指定路径）。",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        proc = subprocess.run(
+            [agy_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print("[错误] 执行 `agy models` 超时（>30s），请检查网络或本地 CLI 服务状态。", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"[错误] 无法启动 `{agy_bin} models`: {exc}", file=sys.stderr)
+        return 1
+
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip()
+        first_line = err_msg.splitlines()[-1] if err_msg else f"exit code {proc.returncode}"
+        print(f"[错误] `agy models` 执行失败: {first_line}", file=sys.stderr)
+        return 1
+
+    synced = parse_agy_models_output(proc.stdout)
+    if not synced:
+        print("[错误] 未从 `agy models` 输出中解析到任何有效模型。", file=sys.stderr)
+        return 1
+
+    today = datetime.date.today().isoformat()
+    cfg["synced_models"] = synced
+    cfg["synced_at"] = today
+    write_config_dict(cfg)
+
+    builtin_ids = {m[1] for m in MODEL_CATALOG}
+    synced_ids = {m["id"] for m in synced}
+    added = [m for m in synced if m["id"] not in builtin_ids]
+    unavailable = [m for m in MODEL_CATALOG if m[1] not in synced_ids]
+
+    print(f"{GREEN}✓{RESET} 已从 `agy models` 同步 {BOLD}{len(synced)}{RESET} 个可用模型并缓存至本地（0ms 启动不受影响）。")
+    if added:
+        print(f"  新增未内置模型 ({len(added)}):")
+        for entry in added:
+            print(f"    + {entry['id']:<32s} {entry['name']}")
+    if unavailable:
+        print(f"  当前账号不可用/已下线 ({len(unavailable)}，已在列表中隐藏):")
+        for _, mid, dname, _ in unavailable:
+            print(f"    - {mid:<32s} {dname}")
+    if not added and not unavailable:
+        print("  内置模型目录已与 `agy models` 完全一致。")
+    print(f"  配置文件: {CONFIG_PATH}")
+    return 0
+
+
 def build_effective_catalog(cfg: Dict[str, object]) -> List[Tuple[str, str, str, str]]:
-    items = list(MODEL_CATALOG)
-    known_ids = {m[1] for m in items}
+    synced_raw = cfg.get("synced_models")
+    synced_entries: List[Tuple[str, str]] = []
+    if isinstance(synced_raw, list):
+        for entry in synced_raw:
+            if isinstance(entry, dict):
+                mid = str(entry.get("id") or "").strip()
+                dname = str(entry.get("name") or mid).strip()
+                if mid:
+                    synced_entries.append((mid, dname))
+
+    items: List[Tuple[str, str, str, str]] = []
+    known_ids = set()
+
+    if synced_entries:
+        synced_map = {mid: dname for mid, dname in synced_entries}
+        for grp, mid, dname, tag in MODEL_CATALOG:
+            if mid in synced_map:
+                items.append((grp, mid, synced_map[mid] or dname, tag))
+                known_ids.add(mid)
+        for mid, dname in synced_entries:
+            if mid not in known_ids:
+                items.append((infer_synced_group(dname, mid), mid, dname, "新同步"))
+                known_ids.add(mid)
+    else:
+        items = list(MODEL_CATALOG)
+        known_ids = {m[1] for m in items}
+
     custom = cfg.get("custom_models")
     extras: List[str] = []
     if isinstance(custom, list):
@@ -142,11 +287,22 @@ def resolve_model_query(
     if not matches:
         tokens = [t for t in q.replace("-", " ").replace("_", " ").split() if t]
         if len(tokens) >= 2:
-            matches = [
+            exact_word_matches = [
                 item
                 for item in catalog
-                if all(tok in f"{item[1]} {item[2]}".lower() for tok in tokens)
+                if all(
+                    tok in re.findall(r"[a-z0-9]+", f"{item[1]} {item[2]}".lower())
+                    for tok in tokens
+                )
             ]
+            if exact_word_matches:
+                matches = exact_word_matches
+            else:
+                matches = [
+                    item
+                    for item in catalog
+                    if all(tok in f"{item[1]} {item[2]}".lower() for tok in tokens)
+                ]
     if len(matches) == 1:
         return matches[0][1], matches
     return None, matches
@@ -299,7 +455,7 @@ def run_tui(cfg: Dict[str, object]) -> int:
             search_hint = (
                 f"{BOLD}{query}{RESET}{DIM}_{RESET}"
                 if query
-                else f"{DIM}直接输入关键词筛选（如 hydrogen / sonnet / opus / xhigh）...{RESET}"
+                else f"{DIM}直接输入关键词筛选（如 helium / hydrogen / sonnet / opus / xhigh）...{RESET}"
             )
             buf.append(f" {CYAN}筛选 >{RESET} {search_hint}\r\n")
             buf.append(f" {DIM}{'─' * inner_w}{RESET}\r\n")
@@ -409,10 +565,12 @@ def print_usage() -> None:
         "常用方式:\n"
         "  swml-model                     打开交互式 TUI 选择器（↑/↓ 选择、打字筛选、Enter 生效）\n"
         "  swml-model current             查看当前默认子代理模型\n"
-        "  swml-model list                列出全部内置及自定义模型\n"
-        "  swml-model <模型ID或简写>       直接切换（如 swml-model hydrogen-xhigh / sonnet-high / opus-high）\n"
+        "  swml-model list                列出全部内置、同步及自定义模型\n"
+        "  swml-model <模型ID或简写>       直接切换（如 swml-model helium-high / helium-xhigh / sonnet-high）\n"
+        "  swml-model sync                调用 agy models 按需同步并缓存最新可用模型（不影响 0ms 启动）\n"
+        "  swml-model sync --clear        清除本地同步缓存，恢复使用内置目录\n"
         "  swml-model --custom <模型ID>    写入任意自定义模型 ID（适配未来新增模型）\n"
-        "  swml-model reset               恢复默认模型 (gemini-4-hydrogen-high)\n"
+        f"  swml-model reset               恢复默认模型 ({DEFAULT_MODEL_ID})\n"
         "  swml-model -h, --help          显示本帮助\n"
     )
 
@@ -443,8 +601,17 @@ def main(argv: List[str]) -> int:
             mark = "*" if mid == current_model else " "
             tag_str = f" [{tag}]" if tag else ""
             print(f"  {mark} {mid:<32s} {dname}{tag_str}")
-        print(f"\n当前默认: {current_model}  (配置文件: {CONFIG_PATH})")
+        synced_at = cfg.get("synced_at")
+        sync_note = f"  [同步缓存: {synced_at}]" if synced_at and cfg.get("synced_models") else ""
+        print(f"\n当前默认: {current_model}  (配置文件: {CONFIG_PATH}){sync_note}")
         return 0
+
+    if arg0 in ("sync", "--sync", "refresh"):
+        clear_flag = len(argv) >= 2 and argv[1] in ("--clear", "clear", "--reset", "reset")
+        if len(argv) >= 2 and not clear_flag:
+            print(f"[错误] 未知的 sync 参数: '{argv[1]}'（支持 `swml-model sync` 或 `swml-model sync --clear`）。", file=sys.stderr)
+            return 2
+        return run_sync(clear=clear_flag)
 
     if arg0 == "reset":
         save_config(DEFAULT_MODEL_ID)
