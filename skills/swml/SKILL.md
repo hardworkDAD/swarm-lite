@@ -9,7 +9,7 @@ description: 手动触发的轻量化主从隔离执行引擎（Swarm Lite）。
 
 **用户显式模型授权与动态模型配置**：
 - 用户主动输入 `/swml`（或要求启用主从隔离模式）即代表**用户显式授权所有执行面 Worker 固定绑定当前生效的 SWML 执行模型**（覆盖 `swarm` 默认继承主会话模型的规则；每次 `swarm{action: "add"}` **严禁省略 `model` 参数**，且严禁改用不支持跨模型路由的 `invoke_subagent`）。
-- **动态读取默认执行模型**：首次激活 `/swml` 以及**每轮新用户任务开始派单前**，先读取 `~/.gemini/config/skills/swml/config.json` 中的 `default_worker_model`（文件不存在或为空时回退为 `gemini-helium-xhigh`）；用户在终端运行 `swml-model` TUI 切换模型后，下一波新派发的 Worker 自动按最新配置生效（若用户在对话中显式要求临时切换某在途 `waiting` Worker，则直接调用 `swarm{action: "model", name: "...", model: "..."}` 平滑切换）。
+- **动态读取默认执行模型（与具体模型版本解耦）**：首次激活 `/swml` 以及**每轮新用户任务开始派单前**，先读取 `~/.gemini/config/skills/swml/config.json` 中的 `default_worker_model`；若配置文件不存在/为空，或派单时发现所配模型已下线不可用，则先调用 `swarm{action: "models"}` 查询官方实时可用列表并优先选用最新高速执行模型（当前冷启动默认回退 `gemini-helium-xhigh`），同时提示用户可通过 `swml-model` 更新默认项。用户在终端运行 `swml-model` TUI 切换模型后（支持打开时 24h 缓存懒刷新与 `Ctrl+R` 热刷新），下一波新派发的 Worker 自动按最新配置生效；若用户在对话中显式要求临时切换某在途 `waiting` Worker，则直接调用 `swarm{action: "model", name: "...", model: "..."}` 平滑切换。
 
 ## 1. 控制面与执行面边界（按信噪比切分）
 - **主会话保留纯控制面（当前所选主模型，如 Neon / Carbon / Opus 等）**：仅负责需求交互、方案设计、配合其他活跃技能维护设计文档、轻量环境预检与增量脏树检查、基于 `git diff` 的只读终审（必要时对关键片段 `±40` 行局部 `read_file`）；**严禁在主会话内联执行任何高噪音构建、测试验证、联调脚本或批量文件操作**。

@@ -85,16 +85,18 @@ mkdir -p ~/.local/bin && cp swarm-lite/bin/swml-model ~/.local/bin/swml-model &&
 Worker 默认模型保存在 `~/.gemini/config/skills/swml/config.json`（默认 `gemini-helium-xhigh`）。在任意终端直接运行 `swml-model`，像原生 `/model` 一样 0ms 秒弹交互选择器：
 
 ```bash
-swml-model                  # 打开 0 延迟终端 TUI 选择器（↑/↓ 选择、直接打字筛选、Enter 生效、Esc 取消）
+swml-model                  # 打开 0 延迟终端 TUI 选择器（↑/↓ 选择、打字筛选、Ctrl+R 刷新、Enter 生效、Esc 取消）
 swml-model current          # 查看当前默认子代理模型
 swml-model list             # 列出全部内置、同步及自定义模型
 swml-model helium-high      # 直接按 ID 或简写一键切换（如 helium-xhigh / hydrogen-high / sonnet-high / opus-high）
-swml-model sync             # 调用 agy models 按需同步并缓存最新可用模型（不影响 0ms 启动）
+swml-model sync             # 立即调用 agy models 同步并缓存最新可用模型（不影响 0ms 启动）
 swml-model sync --clear     # 清除本地同步缓存，恢复仅使用内置目录
 swml-model --custom <ID>    # 写入任意自定义模型 ID（适配未来新模型）
 swml-model reset            # 一键恢复默认 gemini-helium-xhigh
 ```
 
+> **无感自动更新官方模型（零后台轮询）**：`swml-model` 不安装任何常驻进程或定时任务。只有在你主动打开 `swml-model`（或交互终端运行 `swml-model list`）时，若本地缓存超过 **24 小时**或检测到 `agy` 刚升级，才会自动在后台异步调 1 次官方 `agy models` 并原地热刷新列表（失败自动退避 1 小时；设 `SWML_AUTO_SYNC=0` 可关闭自动刷新，仍可随时按 `Ctrl+R` 或手动运行 `swml-model sync`）。
+>
 > SWML 会在激活 `/swml` 以及**每轮新任务开始派单前**自动重读 `config.json`——在旁边终端切完模型，下一波新派发的 Worker 立刻生效；如果只想临时切换某个正在等待的在途 Worker，直接在对话里说一声即可（不改默认配置）。
 
 ---
